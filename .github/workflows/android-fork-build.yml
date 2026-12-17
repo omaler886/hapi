@@ -1,0 +1,190 @@
+name: Android Fork Build
+
+on:
+    push:
+        branches:
+            - main
+        paths:
+            - 'android/**'
+            - 'shared/fixtures/**'
+            - '.github/workflows/android-fork-build.yml'
+    schedule:
+        # Weekly, Monday 03:37 Asia/Shanghai. GitHub may delay scheduled runs.
+        - cron: '37 19 * * 0'
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: android-fork-build
+    cancel-in-progress: false
+
+jobs:
+    build:
+        runs-on: ubuntu-latest
+        defaults:
+            run:
+                working-directory: android
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  # versionCode is the number of commits reachable from HEAD.
+                  fetch-depth: 0
+
+            - name: Select build mode from secret completeness
+              id: config
+              shell: bash
+              env:
+                  GOOGLE_SERVICES_JSON: ${{ secrets.HAPI_GOOGLE_SERVICES_JSON }}
+                  KEYSTORE_BASE64: ${{ secrets.HAPI_UPLOAD_KEYSTORE_BASE64 }}
+                  KEYSTORE_PASSWORD: ${{ secrets.HAPI_UPLOAD_KEYSTORE_PASSWORD }}
+                  KEY_ALIAS: ${{ secrets.HAPI_UPLOAD_KEY_ALIAS }}
+                  KEY_PASSWORD: ${{ secrets.HAPI_UPLOAD_KEY_PASSWORD }}
+              run: |
+                  set -euo pipefail
+
+                  signing_any=false
+                  for value in "$KEYSTORE_BASE64" "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD"; do
+                      if [[ -n "$value" ]]; then signing_any=true; fi
+                  done
+
+                  signing_missing=()
+                  if [[ -z "$KEYSTORE_BASE64" ]]; then signing_missing+=(HAPI_UPLOAD_KEYSTORE_BASE64); fi
+                  if [[ -z "$KEYSTORE_PASSWORD" ]]; then signing_missing+=(HAPI_UPLOAD_KEYSTORE_PASSWORD); fi
+                  if [[ "$signing_any" == true && ${#signing_missing[@]} -gt 0 ]]; then
+                      echo "::error::Incomplete signing secrets; missing: ${signing_missing[*]}"
+                      exit 1
+                  fi
+
+                  has_firebase=false
+                  if [[ -n "${GOOGLE_SERVICES_JSON//[[:space:]]/}" ]]; then has_firebase=true; fi
+                  if [[ "$has_firebase" == true && "$signing_any" != true ]]; then
+                      echo "::error::HAPI_GOOGLE_SERVICES_JSON requires complete release signing secrets"
+                      exit 1
+                  fi
+
+                  if [[ "$has_firebase" == true ]]; then
+                      mode=signed-fcm
+                      build_type=release
+                  elif [[ "$signing_any" == true ]]; then
+                      mode=signed-no-push
+                      build_type=release
+                  else
+                      mode=debug-no-push
+                      build_type=debug
+                  fi
+
+                  version_code="$(git rev-list --count HEAD)"
+                  if [[ ! "$version_code" =~ ^[1-9][0-9]*$ ]]; then
+                      echo "::error::Could not derive a positive versionCode from full git history"
+                      exit 1
+                  fi
+
+                  {
+                      printf 'mode=%s\n' "$mode"
+                      printf 'build_type=%s\n' "$build_type"
+                      printf 'version_code=%s\n' "$version_code"
+                  } >> "$GITHUB_OUTPUT"
+                  printf 'Selected %s (versionCode %s)\n' "$mode" "$version_code"
+
+            - uses: actions/setup-java@v4
+              with:
+                  distribution: temurin
+                  java-version: '21'
+            - uses: gradle/actions/setup-gradle@v4
+
+            - name: Install private Firebase client config and signing key
+              if: steps.config.outputs.build_type == 'release'
+              shell: bash
+              env:
+                  GOOGLE_SERVICES_JSON: ${{ secrets.HAPI_GOOGLE_SERVICES_JSON }}
+                  KEYSTORE_BASE64: ${{ secrets.HAPI_UPLOAD_KEYSTORE_BASE64 }}
+              run: |
+                  set -euo pipefail
+                  umask 077
+
+                  if [[ -n "${GOOGLE_SERVICES_JSON//[[:space:]]/}" ]]; then
+                      printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+                      if ! jq -e '[.client[]?.client_info.android_client_info.package_name] | index("run.hapi.companion") != null' app/google-services.json >/dev/null; then
+                          echo "::error::HAPI_GOOGLE_SERVICES_JSON must contain an Android app with package run.hapi.companion"
+                          exit 1
+                      fi
+                  fi
+
+                  keystore_path="$RUNNER_TEMP/hapi-upload.keystore"
+                  if ! printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$keystore_path"; then
+                      echo "::error::HAPI_UPLOAD_KEYSTORE_BASE64 is not valid base64"
+                      exit 1
+                  fi
+                  if [[ ! -s "$keystore_path" ]]; then
+                      echo "::error::Decoded signing keystore is empty"
+                      exit 1
+                  fi
+                  chmod 600 "$keystore_path"
+                  printf 'HAPI_UPLOAD_KEYSTORE=%s\n' "$keystore_path" >> "$GITHUB_ENV"
+
+            - name: Test, lint and build debug APK without push
+              if: steps.config.outputs.build_type == 'debug'
+              run: >-
+                  ./gradlew
+                  :core:protocol:test
+                  :core:data:testDebugUnitTest
+                  :app:testDebugUnitTest
+                  :app:assembleDebug
+                  :app:lintDebug
+
+            - name: Test and build signed release APK
+              if: steps.config.outputs.build_type == 'release'
+              shell: bash
+              env:
+                  HAPI_UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.HAPI_UPLOAD_KEYSTORE_PASSWORD }}
+                  HAPI_UPLOAD_KEY_ALIAS: ${{ secrets.HAPI_UPLOAD_KEY_ALIAS }}
+                  HAPI_UPLOAD_KEY_PASSWORD: ${{ secrets.HAPI_UPLOAD_KEY_PASSWORD }}
+              run: >-
+                  ./gradlew
+                  :core:protocol:test
+                  :core:data:testDebugUnitTest
+                  :app:testDebugUnitTest
+                  :app:assembleRelease
+
+            - name: Package APK, provenance and SHA-256 checksums
+              shell: bash
+              env:
+                  BUILD_MODE: ${{ steps.config.outputs.mode }}
+                  BUILD_TYPE: ${{ steps.config.outputs.build_type }}
+              run: |
+                  set -euo pipefail
+                  dist="$GITHUB_WORKSPACE/dist"
+                  mkdir -p "$dist"
+
+                  source_apk="$GITHUB_WORKSPACE/android/app/build/outputs/apk/$BUILD_TYPE/app-$BUILD_TYPE.apk"
+                  test -s "$source_apk"
+                  output_apk="$dist/hapi-android-$BUILD_MODE-${{ steps.config.outputs.version_code }}.apk"
+                  cp "$source_apk" "$output_apk"
+
+                  apksigner_path="$(find "${ANDROID_HOME:?}/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+                  test -n "$apksigner_path"
+                  "$apksigner_path" verify --verbose --print-certs "$output_apk" > "$dist/apk-signature.txt"
+
+                  {
+                      printf 'source_commit=%s\n' "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
+                      printf 'version_code=%s\n' "${{ steps.config.outputs.version_code }}"
+                      printf 'build_mode=%s\n' "$BUILD_MODE"
+                      printf 'firebase_client_included=%s\n' "$([[ "$BUILD_MODE" == signed-fcm ]] && printf yes || printf no)"
+                      printf 'device_delivery_tested=no\n'
+                  } > "$dist/build-info.txt"
+                  (cd "$dist" && sha256sum ./*.apk > SHA256SUMS.txt)
+                  cat "$dist/build-info.txt" "$dist/SHA256SUMS.txt"
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: hapi-android-${{ steps.config.outputs.mode }}-${{ steps.config.outputs.version_code }}
+                  path: dist/
+                  if-no-files-found: error
+                  retention-days: 30
+
+            - name: Remove temporary build credentials
+              if: always()
+              shell: bash
+              run: rm -f app/google-services.json "$RUNNER_TEMP/hapi-upload.keystore"
